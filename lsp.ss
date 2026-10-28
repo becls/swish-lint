@@ -113,11 +113,13 @@
           [log 4])]
        [message msg])))
 
+  ;; A successful response must have a result, so #f is sent as null.
   (define (rpc:respond id result)
-    (let ([res (json:make-object [jsonrpc "2.0"] [id id])])
-      (when result
-        (json:extend-object res [result result]))
-      (lsp:send res)))
+    (lsp:send
+     (json:make-object
+      [jsonrpc "2.0"]
+      [id id]
+      [result (or result json-null)])))
 
   (define (rpc:request id method params)
     (lsp:send
@@ -726,28 +728,32 @@
                [semtok-mode 'full]
                )))
     (define (terminate reason state) 'ok)
+    ;; params is optional. Without it, or when it isn't an object, a
+    ;; handler that needs a field reports it missing, with -32602.
+    (define (get-params msg)
+      (let ([params (json:ref msg 'params #f)])
+        (if (json:object? params)
+            params
+            (json:make-object))))
+    ;; lsp-server:incoming-message has already answered a malformed
+    ;; message, so there's a method, an id, or both.
     (define (handle-call msg from state)
       (match msg
-        [#(incoming-message ,msg)
-         (let ([id (json:ref msg 'id #f)])
-           (cond
-            [(not id)
-             (let ([method (json:get msg 'method)]
-                   [params (json:ref msg 'params #f)])
-               `#(reply ok ,(handle-notify method params state)))]
-            [(and (string? id) (ht:ref ($state requests) id #f)) =>
-             (lambda (callback)
-               `#(reply ok
-                   ,(callback msg
-                      ($state copy* [requests (ht:delete requests id)]))))]
-            [(not (json:ref msg 'method #f))
-             ;; A response to a request we are not waiting for
-             (trace-expr `(unexpected-response ,id))
-             `#(reply ok ,state)]
-            [else
-             (let ([method (json:get msg 'method)]
-                   [params (json:ref msg 'params #f)])
-               `#(reply ok ,(do-handle-request id method params state)))]))]))
+        [#(incoming-message ,msg ,method ,id)
+         (cond
+          [(not id)
+           `#(reply ok ,(handle-notify method (get-params msg) state))]
+          [(and (string? id) (ht:ref ($state requests) id #f)) =>
+           (lambda (callback)
+             `#(reply ok
+                 ,(callback msg
+                    ($state copy* [requests (ht:delete requests id)]))))]
+          [(not method)
+           ;; A response to a request we are not waiting for
+           (trace-expr `(unexpected-response ,id))
+           `#(reply ok ,state)]
+          [else
+           `#(reply ok ,(do-handle-request id method (get-params msg) state))])]))
     (define (handle-cast msg state)
       (match msg
         [tower-reconnected
@@ -859,14 +865,21 @@
           ($state copy* [uri->doc (ht:set uri->doc uri doc)]))))
 
     (define (do-handle-request id method params state)
-      (match (try (handle-request id method params state))
+      (match (if (or ($state client-cap) (equal? method "initialize"))
+                 (try (handle-request id method params state))
+                 `#(error -32002 "Server not initialized" ,state))
+        [`(catch #(json-path-not-found ,_ ,path))
+         (rpc:respond-error id -32602
+           (format "Invalid params: missing ~s" path))
+         state]
         [`(catch ,reason)
          (rpc:respond-error id -32000 reason)
          state]
         [#(ok ,result ,state)
          (rpc:respond id result)
          state]
-        [#(ignore ,state)
+        [#(error ,code ,reason ,state)
+         (rpc:respond-error id code reason)
          state]
         [#(spawn ,thunk ,state)
          (let* ([me self]
@@ -880,6 +893,11 @@
 
     (define (handle-request id method params state)
       (match method
+        ["initialize"
+         ;; client-cap also records that the server is initialized.
+         (guard (not (json:object? (json:get params 'capabilities))))
+         `#(error -32602 "Invalid params: capabilities must be an object"
+             ,state)]
         ["initialize"
          ;;(trace-msg (json:make-object [method method] [params params]))
          (let* ([root-uri (json:get params 'rootUri)]
@@ -1023,7 +1041,7 @@
         [,_
          (fprintf (console-error-port) "*** Unhandled message ~s ***\n" method)
          (trace-msg (json:make-object [id id] [method method] [params params]))
-         `#(ignore ,state)]))
+         `#(error -32601 ,(format "Method not found: ~a" method) ,state)]))
 
     (define (handle-notify method params state)
       (match method
@@ -1099,26 +1117,46 @@
 
     (gen-server:start&link 'lsp-server))
 
-  ;; A message that takes longer than this to handle stops the LSP. It
-  ;; means a handler is doing work that belongs in a worker.
+  ;; A malformed message is answered here, so lsp-server only gets
+  ;; well-formed ones. A message that takes longer than 5000 ms to handle
+  ;; stops the LSP. It means a handler is doing work that belongs in a
+  ;; worker.
   (define (lsp-server:incoming-message msg)
-    (gen-server:call 'lsp-server `#(incoming-message ,msg) 5000))
+    (cond
+     [(not (json:object? msg))
+      (rpc:respond-error json-null -32600
+        "Invalid Request: not an object")]
+     [else
+      (let ([id (json:ref msg 'id #f)]
+            [method (json:ref msg 'method #f)])
+        (cond
+         [(and (not id) (not method))
+          (rpc:respond-error json-null -32600
+            "Invalid Request: no id or method")]
+         [(and id method (not (or (fixnum? id) (string? id))))
+          ;; LSP request ids are integers or strings.
+          (rpc:respond-error json-null -32600
+            "Invalid Request: id must be an integer or a string")]
+         [else
+          (gen-server:call 'lsp-server
+            `#(incoming-message ,msg ,method ,id)
+            5000)]))]))
 
   ;; Crash reports go to the tower's log. Also summarize them on stderr,
   ;; which the editor shows, so that a crash isn't silent.
   (define (report-crash reason)
-    (define (describe msg)
-      (let ([method (json:ref msg 'method #f)]
-            [id (json:ref msg 'id #f)])
-        (cond
-         [(and method id) (format "~a (request ~s)" method id)]
-         [method method]
-         [else (format "the response to request ~s" id)])))
+    ;; There's a method, an id, or both. lsp-server:incoming-message
+    ;; answers a message with neither instead of sending it.
+    (define (describe method id)
+      (cond
+       [(and method id) (format "~a (request ~s)" method id)]
+       [method method]
+       [else (format "the response to request ~s" id)]))
     (fprintf (console-error-port) "swish-lint: ~a\n"
       (match reason
-        [#(timeout #(gen-server call (lsp-server #(incoming-message ,msg) ,ms)))
+        [#(timeout #(gen-server call (lsp-server #(incoming-message ,_ ,method ,id) ,ms)))
          (format "lsp-server took longer than ~a ms to handle ~a"
-           ms (describe msg))]
+           ms (describe method id))]
         [,_
          ;; The reason may hold a large message.
          (parameterize ([print-level 4] [print-length 8])
@@ -1212,7 +1250,11 @@
 
 ;; The reason the LSP stops with when handling msg takes too long.
 (define (timeout-reason msg)
-  `#(timeout #(gen-server call (lsp-server #(incoming-message ,msg) 5000))))
+  (let ([method (json:ref msg 'method #f)]
+        [id (json:ref msg 'id #f)])
+    `#(timeout
+       #(gen-server call
+          (lsp-server #(incoming-message ,msg ,method ,id) 5000)))))
 
 (isolate-mat report-crash-timeout ()
   ;; The message is named by its method and id, not printed whole.
